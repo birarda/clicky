@@ -68,6 +68,18 @@ pub struct Ipod4g {
     reset_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     executor: Executor,
+
+    /// Steps run, and instructions each core ran, since starting.
+    counts: StepCounts,
+}
+
+/// How far a system has run: its steps, each a tick of every device, and the
+/// instructions each core ran in them (a core asleep runs none).
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct StepCounts {
+    pub steps: u64,
+    pub cpu: u64,
+    pub cop: u64,
 }
 
 /// Helper function for calling vectors of EVP
@@ -123,6 +135,7 @@ impl Ipod4g {
             reset_requested: Default::default(),
 
             executor,
+            counts: StepCounts::default(),
         };
 
         sys.reset_requested = sys.devices.soc.devcon.reset_requested();
@@ -178,6 +191,32 @@ impl Ipod4g {
         Ok(sys)
     }
 
+    /// Runs the system as [`System::run`] does, calling `on_access` for each
+    /// access either core makes to one of `addrs`, with how far the system
+    /// had run when it was made: to trace a device's use, such as the LCD's,
+    /// in emulated instructions rather than the host's time.
+    pub fn run_sniffing(
+        &mut self,
+        addrs: &[u32],
+        mut on_access: impl FnMut(StepCounts, CpuId, MemAccess),
+    ) -> FatalMemResult<()> {
+        loop {
+            let counts = self.counts;
+            let running = self.step(
+                BlockMode::Blocking,
+                (addrs, |cpuid, access| on_access(counts, cpuid, access)),
+            )?;
+            if !running {
+                return Ok(());
+            }
+        }
+    }
+
+    /// How far the system has run.
+    pub fn step_counts(&self) -> StepCounts {
+        self.counts
+    }
+
     fn warm_reset(&mut self) {
         self.devices.soc.warm_reset();
 
@@ -230,10 +269,15 @@ impl Ipod4g {
 
         // TODO: if neither CPU is running, efficiently block until the next IRQ
 
+        self.counts.steps += 1;
         let devices = &mut self.devices;
         for (cpu, cpuid) in [(&mut self.cpu, CpuId::Cpu), (&mut self.cop, CpuId::Cop)].iter_mut() {
             if !devices.soc.cpucon.is_cpu_running(*cpuid) {
                 continue;
+            }
+            match cpuid {
+                CpuId::Cpu => self.counts.cpu += 1,
+                CpuId::Cop => self.counts.cop += 1,
             }
 
             // XXX: armv4t_emu doesn't currently expose any way to differentiate between
