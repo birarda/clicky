@@ -24,11 +24,19 @@ impl<'a, M: Memory, F: FnMut(MemAccess)> MemSniffer<'a, M, F> {
 macro_rules! impl_memsniff_r {
     ($fn:ident, $ret:ty) => {
         fn $fn(&mut self, addr: u32) -> MemResult<$ret> {
-            let ret = self.mem.$fn(addr)?;
+            let ret = self.mem.$fn(addr);
             if self.addrs.contains(&addr) {
-                (self.on_access)(ret.to_memaccess(addr, MemAccessKind::Read));
+                // A stubbed read still reaches the guest, with its stub value.
+                let val = match ret {
+                    Ok(val) => Some(val),
+                    Err(StubRead(_, val)) => Some(val as $ret),
+                    Err(_) => None,
+                };
+                if let Some(val) = val {
+                    (self.on_access)(val.to_memaccess(addr, MemAccessKind::Read));
+                }
             }
-            Ok(ret)
+            ret
         }
     };
 }
@@ -36,11 +44,12 @@ macro_rules! impl_memsniff_r {
 macro_rules! impl_memsniff_w {
     ($fn:ident, $val:ty) => {
         fn $fn(&mut self, addr: u32, val: $val) -> MemResult<()> {
-            self.mem.$fn(addr, val)?;
-            if self.addrs.contains(&addr) {
+            let ret = self.mem.$fn(addr, val);
+            // A stubbed write still reaches the device.
+            if matches!(ret, Ok(()) | Err(StubWrite(..))) && self.addrs.contains(&addr) {
                 (self.on_access)(val.to_memaccess(addr, MemAccessKind::Write));
             }
-            Ok(())
+            ret
         }
     };
 }
